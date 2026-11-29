@@ -19,6 +19,11 @@ from engine.aquifer import (
     veh_aquifer_influx,
     veh_dimensionless_influx,
 )
+from engine.forecast import (
+    DAYS_PER_MONTH,
+    ForecastResult,
+    forecast_pressure,
+)
 from engine.mbe import (
     MBEResult,
     calculate_drive_indices,
@@ -84,4 +89,7 @@ __all__ = [
     "compute_diagnostic_tables",
     "calculate_drive_indices",
     "fit_mbe_model",
+    "DAYS_PER_MONTH",
+    "ForecastResult",
+    "forecast_pressure",
 ]
