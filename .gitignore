@@ -1,6 +1,25 @@
+# Virtual environments & Python caches
 venv/
+.venv/
 __pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets & local configuration
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Local datasets & generated report / temporary outputs
 *.xlsx
+*.xls
+reports/artifacts/
+*.log
+*.tmp
+
+# Internal planning & workspace specs
 SPEC.md
 AGENTS.md
-.pytest_cache/

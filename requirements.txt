@@ -1,7 +1,14 @@
-pandas
+# Core scientific & reservoir engineering computation
 numpy
+pandas
 scipy
+
+# Visualization & Excel report generation
 matplotlib
 openpyxl
+
+# Interactive diagnostic dashboard
 streamlit
+
+# Automated validation & integration test suite
 pytest
