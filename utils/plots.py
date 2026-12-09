@@ -32,6 +32,10 @@ from engine.mbe import MBEResult, _resolve_column, _resolve_time_days
 
 ArrayLike = Union[list[float], tuple[float, ...], np.ndarray, pd.Series]
 
+# Separate lightweight screen rendering DPI from high-resolution export DPI
+SCREEN_DPI: int = 115
+EXPORT_DPI: int = 300
+
 # ============================================================================
 # CONSISTENT COLORBLIND-FRIENDLY STYLING & PALETTE
 # ============================================================================
@@ -108,7 +112,7 @@ _FALLBACK_STYLES: tuple[dict[str, Any], ...] = (
 def save_figure(
     fig: Figure,
     output_path: Union[str, Path],
-    dpi: int = 300,
+    dpi: int = EXPORT_DPI,
 ) -> Path:
     """
     Save a Matplotlib figure cleanly to disk, creating parent directories if needed.
@@ -167,12 +171,13 @@ def _smart_tick_formatter(val: float, _pos: Any) -> str:
 def _resolve_figure_and_axes(
     ax: Optional[Axes],
     figsize: tuple[float, float] = (8.5, 5.2),
+    dpi: Optional[float] = SCREEN_DPI,
 ) -> tuple[Figure, Axes, bool]:
     """
     Resolve ``(Figure, Axes, created_new)`` from an optional Matplotlib ``Axes``.
     """
     if ax is None:
-        fig, out_ax = plt.subplots(figsize=figsize)
+        fig, out_ax = plt.subplots(figsize=figsize, dpi=dpi)
         fig.patch.set_facecolor("white")
         return fig, out_ax, True
 
@@ -193,11 +198,12 @@ def _resolve_figure_and_axes(
 def _figure_session(
     ax: Optional[Axes],
     figsize: tuple[float, float] = (8.5, 5.2),
+    dpi: Optional[float] = SCREEN_DPI,
 ) -> Iterator[tuple[Figure, Axes, bool]]:
     """
     Create or reuse a Matplotlib figure/axes and close newly created figures on error.
     """
-    fig, out_ax, created_new = _resolve_figure_and_axes(ax, figsize=figsize)
+    fig, out_ax, created_new = _resolve_figure_and_axes(ax, figsize=figsize, dpi=dpi)
     try:
         yield fig, out_ax, created_new
     except Exception:
@@ -324,7 +330,7 @@ def _finalize_figure(
     if created_new:
         fig.tight_layout()
     if save_path is not None:
-        save_figure(fig, save_path, dpi=300)
+        save_figure(fig, save_path, dpi=EXPORT_DPI)
     return fig
 
 
@@ -1203,6 +1209,8 @@ def plot_pressure_forecast(
 
 
 __all__ = [
+    "SCREEN_DPI",
+    "EXPORT_DPI",
     "save_figure",
     "plot_havlena_odeh_gas_cap",
     "plot_havlena_odeh_water_drive",

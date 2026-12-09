@@ -9,6 +9,7 @@ from data.loader import (
     load_benchmark_data,
     load_custom_production_csv,
     load_volve_production,
+    load_volve_raw_data,
 )
 
 __all__ = [
@@ -16,6 +17,7 @@ __all__ = [
     "SM3_GAS_TO_SCF",
     "BAR_TO_PSI",
     "load_volve_production",
+    "load_volve_raw_data",
     "load_benchmark_data",
     "load_custom_production_csv",
 ]

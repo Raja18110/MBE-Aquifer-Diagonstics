@@ -864,6 +864,11 @@ def compute_diagnostic_tables(
     else:
         we_vec = np.zeros(n_rows, dtype=np.float64)
 
+    # Normalize signed zero (-0.0 -> 0.0) and ensure initial t == 0 row is never NaN
+    we_vec = np.where(we_vec == 0.0, 0.0, we_vec)
+    if inputs.time_days is not None:
+        we_vec = np.where((inputs.time_days == 0.0) & ~np.isfinite(we_vec), 0.0, we_vec)
+
     eo = inputs.eo
     f_obs = inputs.f_obs
     eg = inputs.eg
@@ -1166,6 +1171,9 @@ def fit_mbe_model(
     efw_opt = (1.0 + m_opt) * efw_m0 if efw_varies else efw_fixed
     et_opt = np.asarray(calculate_total_expansion(eo, eg, efw_opt, m=m_opt), dtype=np.float64)
     we_opt = coeff_opt * unit_we if has_aquifer else np.zeros_like(f_obs)
+    we_opt = np.where(we_opt == 0.0, 0.0, we_opt)
+    if inputs.time_days is not None and has_aquifer and model_name != "pot":
+        we_opt = np.where(inputs.time_days == 0.0, 0.0, we_opt)
     f_model = n_opt * et_opt + we_opt
 
     residuals, r2, rmse = _compute_fit_metrics(f_obs, f_model)
