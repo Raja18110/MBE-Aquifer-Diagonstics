@@ -30,6 +30,17 @@ BAR_TO_PSI: float = 14.5038
 
 DEFAULT_VOLVE_PATH: str = "data/raw/Volve production data.xlsx"
 
+_VOLVE_REQUIRED_COLS: tuple[str, ...] = (
+    "DATEPRD",
+    "BORE_OIL_VOL",
+    "BORE_GAS_VOL",
+    "BORE_WAT_VOL",
+    "BORE_WI_VOL",
+    "AVG_DOWNHOLE_PRESSURE",
+)
+
+_VOLVE_READ_COLS: frozenset[str] = frozenset((*_VOLVE_REQUIRED_COLS, "WELL_BORE_CODE"))
+
 
 def _get_project_root() -> Path:
     """Return the absolute path to the project root directory."""
@@ -87,12 +98,64 @@ def _resolve_file_path(
     raise FileNotFoundError(f"Could not locate file at '{file_path}' or within project root '{root}'.")
 
 
+def load_volve_raw_data(
+    file_path: Union[str, Path] = DEFAULT_VOLVE_PATH,
+    sheet_name: str = "Daily Production Data",
+) -> pd.DataFrame:
+    """
+    Read the raw Equinor Volve daily production Excel/CSV table containing only required columns.
+
+    Parameters
+    ----------
+    file_path : Union[str, Path], default "data/raw/Volve production data.xlsx"
+        Path to the Volve production dataset (.xlsx, .xls, or .csv).
+    sheet_name : str, default "Daily Production Data"
+        Excel sheet name containing daily production records.
+
+    Returns
+    -------
+    pd.DataFrame
+        Raw daily production DataFrame with required production, pressure, and optional wellbore columns.
+    """
+    is_default_path = (
+        str(file_path) == DEFAULT_VOLVE_PATH
+        or str(file_path) == "data/raw/Volve production data.xlsx"
+    )
+    resolved_path = _resolve_file_path(
+        file_path,
+        fallback_subpaths=[
+            "data/raw/Volve production data.xlsx",
+            "data/Volve production data.xlsx",
+        ],
+        allow_fallbacks=is_default_path,
+    )
+
+    if resolved_path.suffix.lower() in [".xlsx", ".xls"]:
+        df_raw = pd.read_excel(
+            resolved_path,
+            sheet_name=sheet_name,
+            usecols=lambda col: col in _VOLVE_READ_COLS,
+        )
+    else:
+        df_raw = pd.read_csv(
+            resolved_path,
+            usecols=lambda col: col in _VOLVE_READ_COLS,
+        )
+
+    missing_cols = [col for col in _VOLVE_REQUIRED_COLS if col not in df_raw.columns]
+    if missing_cols:
+        raise KeyError(f"Input file is missing required columns: {missing_cols}")
+
+    return df_raw
+
+
 def load_volve_production(
     file_path: Union[str, Path] = "data/raw/Volve production data.xlsx",
     sheet_name: str = "Daily Production Data",
     well_bore_code: Optional[str] = None,
     exclude_zero_pressure: bool = True,
     drop_pre_production: bool = False,
+    raw_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """
     Load Equinor Volve daily production Excel/CSV data, aggregate daily volumes
@@ -116,6 +179,9 @@ def load_volve_production(
         the monthly average pressure (0 bar indicates gauge offline or shut-in).
     drop_pre_production : bool, default False
         If True, drops early months where cumulative oil production Np is 0.
+    raw_df : Optional[pd.DataFrame], optional
+        Pre-loaded raw daily Volve DataFrame (e.g., from a cached Excel read). When
+        provided, skips reading the workbook from disk.
 
     Returns
     -------
@@ -149,36 +215,13 @@ def load_volve_production(
     KeyError
         If required production columns are missing in the input file.
     """
-    is_default_path = (
-        str(file_path) == DEFAULT_VOLVE_PATH
-        or str(file_path) == "data/raw/Volve production data.xlsx"
-    )
-    resolved_path = _resolve_file_path(
-        file_path,
-        fallback_subpaths=[
-            "data/raw/Volve production data.xlsx",
-            "data/Volve production data.xlsx",
-        ],
-        allow_fallbacks=is_default_path,
-    )
-
-    if resolved_path.suffix.lower() in [".xlsx", ".xls"]:
-        df_raw = pd.read_excel(resolved_path, sheet_name=sheet_name)
+    if raw_df is None:
+        df_raw = load_volve_raw_data(file_path=file_path, sheet_name=sheet_name)
     else:
-        df_raw = pd.read_csv(resolved_path)
-
-    # Validate required columns
-    required_cols = [
-        "DATEPRD",
-        "BORE_OIL_VOL",
-        "BORE_GAS_VOL",
-        "BORE_WAT_VOL",
-        "BORE_WI_VOL",
-        "AVG_DOWNHOLE_PRESSURE",
-    ]
-    missing_cols = [col for col in required_cols if col not in df_raw.columns]
-    if missing_cols:
-        raise KeyError(f"Input file is missing required columns: {missing_cols}")
+        df_raw = raw_df
+        missing_cols = [col for col in _VOLVE_REQUIRED_COLS if col not in df_raw.columns]
+        if missing_cols:
+            raise KeyError(f"Input file is missing required columns: {missing_cols}")
 
     df = df_raw.copy()
 

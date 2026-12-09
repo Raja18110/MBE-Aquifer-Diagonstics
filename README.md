@@ -1,5 +1,9 @@
 # Material Balance Equation (MBE) & Analytical Aquifer Influx Modeling for Reservoir Drive Diagnostics
 
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://mbe-aquifer-diagnostics.streamlit.app/)
+
+**Live Interactive Dashboard:** https://mbe-aquifer-diagnostics.streamlit.app/
+
 A modular Python reservoir engineering suite for **Black-Oil PVT modeling**, **Havlena-Odeh & Campbell material balance diagnostics**, **analytical steady/unsteady-state aquifer influx modeling**, **dynamic drive-index partitioning**, **Brent-solver pressure depletion forecasting**, **automated OpenPyXL reporting**, and **interactive Streamlit analytics with Live Monthly Replay**.
 
 All engineering calculations, unit conversions, diagnostic tables, and visualizations operate strictly in standard oilfield units (`STB`, `MMSTB`, `SCF`, `psi`, `rb/STB`, `rb/SCF`, `cp`, `md`, `ft`, `days`).

@@ -14,10 +14,13 @@ All volumes, pressures, and fluid properties strictly use oilfield units:
 STB, MMSTB, SCF, psi, rb/STB, rb/SCF, cp, md, ft, and days.
 """
 
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass, fields
+import hashlib
 import io
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any, Optional, Union
 
@@ -37,6 +40,7 @@ from data.loader import (
     load_benchmark_data,
     load_custom_production_csv,
     load_volve_production,
+    load_volve_raw_data,
 )
 from engine.aquifer import pot_aquifer_initial_water, radial_aquifer_constant
 from engine.forecast import DAYS_PER_MONTH, ForecastResult, forecast_pressure
@@ -53,6 +57,8 @@ from engine.pvt import (
 )
 from utils.export import export_mbe_report_to_excel
 from utils.plots import (
+    EXPORT_DPI,
+    SCREEN_DPI,
     plot_aquifer_comparison,
     plot_campbell,
     plot_drive_indices,
@@ -102,6 +108,13 @@ VEH_GEOMETRIES: tuple[str, ...] = (
 )
 
 Z_METHODS: tuple[str, ...] = ("papay", "hall_yarborough")
+
+DEFAULT_FALLBACK_OIL_RATE: float = 5000.0
+DEFAULT_REPLAY_DELAY_SEC: float = 0.50
+REPLAY_SPEED_OPTIONS: tuple[float, ...] = (0.25, 0.50, 0.75, 1.00)
+REPLAY_STEP_SIZE_OPTIONS: tuple[int, ...] = (1, 2, 4)
+
+_MPL_RENDER_LOCK = threading.RLock()
 
 
 def get_dataset_defaults(dataset_name: str) -> dict[str, Any]:
@@ -198,10 +211,10 @@ def get_dataset_defaults(dataset_name: str) -> dict[str, Any]:
             "ra": 12000.0,
             "theta": 360.0,
             "veh_geometry": "radial_infinite",
-            "oil_rate": 5000.0,
+            "oil_rate": DEFAULT_FALLBACK_OIL_RATE,
             "n_months": 36,
-            "water_cut": 0.50,
-            "water_inj_rate": 5000.0,
+            "water_cut": 0.00,
+            "water_inj_rate": 0.0,
             "p_min_psi": 1500.0,
         }
     return {
@@ -237,6 +250,17 @@ def get_dataset_defaults(dataset_name: str) -> dict[str, Any]:
 # DATA LOADING & PVT PREPARATION HELPERS
 # ============================================================================
 @st.cache_data(show_spinner=False)
+def load_volve_raw_cached(
+    file_path: Union[str, Path] = DEFAULT_VOLVE_PATH,
+    sheet_name: str = "Daily Production Data",
+) -> pd.DataFrame:
+    """
+    Cache raw Equinor Volve Excel/CSV table so switching wells never re-reads disk.
+    """
+    return load_volve_raw_data(file_path=file_path, sheet_name=sheet_name)
+
+
+@st.cache_data(show_spinner=False)
 def list_volve_wells(file_path: Union[str, Path] = DEFAULT_VOLVE_PATH) -> list[str]:
     """
     Return available Volve filter selections: ``["Field Total", ...]``.
@@ -244,19 +268,7 @@ def list_volve_wells(file_path: Union[str, Path] = DEFAULT_VOLVE_PATH) -> list[s
     Discovers individual wellbores from the Volve production file that have at
     least 3 positive oil-producing months with valid downhole gauge pressure.
     """
-    is_default = str(file_path) == DEFAULT_VOLVE_PATH
-    resolved = _resolve_file_path(
-        file_path,
-        fallback_subpaths=[
-            "data/raw/Volve production data.xlsx",
-            "data/Volve production data.xlsx",
-        ],
-        allow_fallbacks=is_default,
-    )
-    if resolved.suffix.lower() in {".xlsx", ".xls"}:
-        raw = pd.read_excel(resolved, sheet_name="Daily Production Data")
-    else:
-        raw = pd.read_csv(resolved)
+    raw = load_volve_raw_cached(file_path=file_path).copy()
 
     if "WELL_BORE_CODE" not in raw.columns:
         return ["Field Total"]
@@ -358,11 +370,13 @@ def load_selected_dataset(
     """
     if dataset_name == "Equinor Volve Field":
         well_code = None if not well_filter or well_filter == "Field Total" else well_filter
+        raw_volve = load_volve_raw_cached(file_path=volve_path)
         df = load_volve_production(
             file_path=volve_path,
             well_bore_code=well_code,
             exclude_zero_pressure=True,
             drop_pre_production=True,
+            raw_df=raw_volve,
         )
         return _finalize_time_and_pressure(df)
 
@@ -763,6 +777,186 @@ def _extract_terminal_drive_shares(mbe_result: MBEResult) -> tuple[float, float,
     )
 
 
+def compute_dataset_forecast_defaults(
+    df: Optional[pd.DataFrame],
+    *,
+    fallback_oil_rate: float = DEFAULT_FALLBACK_OIL_RATE,
+    fallback_water_cut: float = 0.0,
+    fallback_water_inj_rate: float = 0.0,
+    max_rate: float = 500000.0,
+    max_water_cut: float = 0.95,
+) -> dict[str, float]:
+    """
+    Compute dataset-aware default forecast rates (STB/day) and water cut (fraction).
+
+    Derives trailing 12-month (or trailing active) average oil production rate,
+    producing water cut, and water injection rate from ``df``, falling back to
+    ``fallback_oil_rate`` (5,000 STB/day) when rates are unavailable.
+    """
+    fallback = {
+        "oil_rate": float(min(max(fallback_oil_rate, 0.0), max_rate)),
+        "water_cut": float(min(max(fallback_water_cut, 0.0), max_water_cut)),
+        "water_inj_rate": float(min(max(fallback_water_inj_rate, 0.0), max_rate)),
+    }
+    if df is None or df.empty:
+        return fallback
+
+    if "oil_vol_STB" in df.columns:
+        tail = df.tail(min(12, len(df)))
+        oil_sum = float(np.nansum(tail["oil_vol_STB"].to_numpy(dtype=np.float64)))
+        if oil_sum <= 0.0:
+            oil_series = df["oil_vol_STB"].fillna(0.0)
+            active = df[oil_series > 0.0]
+            if not active.empty:
+                tail = active.tail(min(12, len(active)))
+                oil_sum = float(np.nansum(tail["oil_vol_STB"].to_numpy(dtype=np.float64)))
+
+        if oil_sum > 0.0 and len(tail) > 0:
+            elapsed_days = float(len(tail)) * DAYS_PER_MONTH
+            qo = oil_sum / elapsed_days
+            wat_sum = (
+                float(np.nansum(tail["water_vol_STB"].to_numpy(dtype=np.float64)))
+                if "water_vol_STB" in tail.columns
+                else 0.0
+            )
+            wi_sum = (
+                float(np.nansum(tail["water_inj_STB"].to_numpy(dtype=np.float64)))
+                if "water_inj_STB" in tail.columns
+                else 0.0
+            )
+            wat_pos = max(wat_sum, 0.0)
+            wi_pos = max(wi_sum, 0.0)
+            total_liq = oil_sum + wat_pos
+            wc = wat_pos / total_liq if total_liq > 0.0 else 0.0
+            qwi = wi_pos / elapsed_days
+            return {
+                "oil_rate": float(round(min(max(qo, 0.0), max_rate), 1)),
+                "water_cut": float(round(min(max(wc, 0.0), max_water_cut), 2)),
+                "water_inj_rate": float(round(min(max(qwi, 0.0), max_rate), 1)),
+            }
+
+    if "Np_STB" in df.columns and len(df) >= 2:
+        np_arr = df["Np_STB"].to_numpy(dtype=np.float64)
+        t_arr = (
+            df["time_days"].to_numpy(dtype=np.float64)
+            if "time_days" in df.columns
+            else np.arange(len(df), dtype=np.float64) * DAYS_PER_MONTH
+        )
+        wp_arr = (
+            df["Wp_STB"].to_numpy(dtype=np.float64)
+            if "Wp_STB" in df.columns
+            else np.zeros_like(np_arr)
+        )
+        wi_arr = (
+            df["Wi_STB"].to_numpy(dtype=np.float64)
+            if "Wi_STB" in df.columns
+            else np.zeros_like(np_arr)
+        )
+
+        # Locate latest active interval with positive oil production and elapsed time
+        end_idx = len(df) - 1
+        while end_idx > 0:
+            dt_step = float(t_arr[end_idx] - t_arr[end_idx - 1])
+            dnp_step = float(np_arr[end_idx] - np_arr[end_idx - 1])
+            if np.isfinite(dt_step) and np.isfinite(dnp_step) and dt_step > 0.0 and dnp_step > 0.0:
+                break
+            end_idx -= 1
+
+        if end_idx > 0:
+            start_idx = 0
+            for idx in range(end_idx - 1, -1, -1):
+                if (t_arr[end_idx] - t_arr[idx]) >= 365.0:
+                    start_idx = idx
+                    break
+
+            dt = float(t_arr[end_idx] - t_arr[start_idx])
+            dnp = float(np_arr[end_idx] - np_arr[start_idx])
+            dwp = float(wp_arr[end_idx] - wp_arr[start_idx])
+            dwi = float(wi_arr[end_idx] - wi_arr[start_idx])
+            if np.isfinite(dt) and np.isfinite(dnp) and dt > 0.0 and dnp > 0.0:
+                qo = dnp / dt
+                qw = max(dwp, 0.0) / dt if np.isfinite(dwp) else 0.0
+                qwi = max(dwi, 0.0) / dt if np.isfinite(dwi) else 0.0
+                wc = qw / (qo + qw) if (qo + qw) > 0.0 else 0.0
+                return {
+                    "oil_rate": float(round(min(max(qo, 0.0), max_rate), 1)),
+                    "water_cut": float(round(min(max(wc, 0.0), max_water_cut), 2)),
+                    "water_inj_rate": float(round(min(max(qwi, 0.0), max_rate), 1)),
+                }
+
+    return fallback
+
+
+def prepare_diagnostic_preview_df(mbe_result: MBEResult) -> pd.DataFrame:
+    """
+    Extract Tab 2 Diagnostic Table Preview columns and enforce ``We = 0.0`` (non-NaN) at ``t = 0``.
+    """
+    diag = mbe_result.diagnostic_table
+    preview_cols = [
+        c
+        for c in ("time_days", "pressure_psi", "Np_STB", "F", "Et", "We", "X1", "Y1", "X2", "Y2")
+        if c in diag.columns
+    ]
+    preview = diag[preview_cols].copy()
+    if "We" in preview.columns:
+        we_vals = preview["We"].to_numpy(dtype=np.float64)
+        we_vals = np.where(np.isfinite(we_vals), we_vals, 0.0)
+        if "time_days" in preview.columns:
+            t_vals = preview["time_days"].to_numpy(dtype=np.float64)
+            we_vals = np.where((t_vals == 0.0) & (np.abs(we_vals) < 1.0e-12), 0.0, we_vals)
+        we_vals = np.where(we_vals == 0.0, 0.0, we_vals)
+        preview["We"] = we_vals
+    return preview
+
+
+def sync_replay_state(
+    state: MutableMapping[str, Any],
+    dataset_name: str,
+    well_filter: str,
+    max_months: int,
+) -> int:
+    """
+    Synchronize Live Monthly Replay session state when switching datasets or well filters.
+
+    Tracks the active ``(dataset_name, well_filter)`` tuple in ``state["active_dataset"]``.
+    When the tuple changes, resets ``state["replay_playing"] = False`` and defaults
+    ``state["replay_month"]`` (along with ``replay_step`` and ``replay_slider``) to
+    ``max_months``. On subsequent runs, clamps ``replay_month`` into ``[3, max_months]``
+    so ``st.slider`` never raises ``StreamlitAPIException (value > max_value)``.
+    """
+    max_m = max(3, int(max_months))
+    active_key = (str(dataset_name), str(well_filter))
+
+    if state.get("active_dataset") != active_key:
+        state["active_dataset"] = active_key
+        state["replay_playing"] = False
+        state["_replay_advance_pending"] = False
+        state["_replay_max_months"] = max_m
+        state["replay_month"] = max_m
+        state["replay_step"] = max_m
+        state["replay_slider"] = max_m
+        state["replay_dataset_sig"] = f"{dataset_name}::{well_filter}::{max_m}"
+        return max_m
+
+    if state.get("_replay_max_months") != max_m:
+        state["replay_playing"] = False
+        state["_replay_advance_pending"] = False
+        state["_replay_max_months"] = max_m
+
+    raw_val = state.get("replay_month", state.get("replay_step", max_m))
+    try:
+        current_val = int(raw_val)
+    except (TypeError, ValueError):
+        current_val = max_m
+
+    clamped = min(max(3, current_val), max_m)
+    state["replay_month"] = clamped
+    state["replay_step"] = clamped
+    state["replay_slider"] = clamped
+    state["replay_dataset_sig"] = f"{dataset_name}::{well_filter}::{max_m}"
+    return clamped
+
+
 def generate_diagnostic_note(mbe_result: MBEResult) -> str:
     """
     Generate an automated reservoir drive-mechanism diagnostic note from ``mbe_result``.
@@ -979,19 +1173,20 @@ def figure_to_png_bytes(
         raise ValueError(f"dpi must be a positive number, got {dpi}.")
 
     buf = io.BytesIO()
-    try:
-        fig.savefig(
-            buf,
-            format="png",
-            dpi=dpi,
-            bbox_inches="tight",
-            facecolor=fig.get_facecolor(),
-            edgecolor="none",
-        )
-        return buf.getvalue()
-    finally:
-        if close_fig:
-            plt.close(fig)
+    with _MPL_RENDER_LOCK:
+        try:
+            fig.savefig(
+                buf,
+                format="png",
+                dpi=dpi,
+                bbox_inches="tight",
+                facecolor=fig.get_facecolor(),
+                edgecolor="none",
+            )
+            return buf.getvalue()
+        finally:
+            if close_fig:
+                plt.close(fig)
 
 
 def build_excel_report_bytes(
@@ -1041,7 +1236,7 @@ def plot_production_pressure_overview(df: pd.DataFrame) -> Figure:
         else np.zeros_like(np_mmstb)
     )
 
-    fig, (ax_vol, ax_p) = plt.subplots(2, 1, figsize=(9.2, 6.0), sharex=True)
+    fig, (ax_vol, ax_p) = plt.subplots(2, 1, figsize=(9.2, 6.0), sharex=True, dpi=SCREEN_DPI)
     fig.patch.set_facecolor("white")
 
     # Top panel: Cumulative volumes
@@ -1092,7 +1287,7 @@ def plot_pvt_overview(pvt_df: pd.DataFrame) -> Figure:
     rs_sorted = pvt_df["Rs"].to_numpy(dtype=np.float64)[order]
     bg_sorted = pvt_df["Bg"].to_numpy(dtype=np.float64)[order]
 
-    fig, (ax_oil, ax_gas) = plt.subplots(2, 1, figsize=(9.2, 6.0), sharex=True)
+    fig, (ax_oil, ax_gas) = plt.subplots(2, 1, figsize=(9.2, 6.0), sharex=True, dpi=SCREEN_DPI)
     fig.patch.set_facecolor("white")
 
     ax_oil.plot(p_sorted, bo_sorted, color="#1F4E78", linewidth=2.1, label="Oil FVF, Bo (rb/STB)")
@@ -1125,25 +1320,64 @@ def plot_pvt_overview(pvt_df: pd.DataFrame) -> Figure:
 # ============================================================================
 # STREAMLIT UI RENDERING HELPERS
 # ============================================================================
+@st.cache_data(show_spinner=False, max_entries=64)
+def _render_cached_screen_png(
+    cache_key: tuple[Any, ...],
+    _fig_builder: Callable[[], Figure],
+) -> bytes:
+    """Render and cache lightweight 115 DPI PNG bytes keyed by ``cache_key``."""
+    _ = cache_key
+    with _MPL_RENDER_LOCK:
+        fig = _fig_builder()
+        return figure_to_png_bytes(fig, dpi=SCREEN_DPI, close_fig=True)
+
+
 def _render_figure_with_download(
-    fig: Figure,
+    fig_or_builder: Union[Figure, Callable[[], Figure]],
     file_name: str,
     button_label: str,
     button_key: str,
+    screen_cache_key: Optional[tuple[Any, ...]] = None,
 ) -> None:
-    """Display a Matplotlib figure in Streamlit, capture 300 DPI PNG bytes, and close ``fig``."""
-    try:
-        st.pyplot(fig, width="stretch")
-        png_bytes = figure_to_png_bytes(fig, dpi=300, close_fig=False)
-    finally:
-        plt.close(fig)
+    """
+    Display a Matplotlib figure in Streamlit at screen DPI (115), close it immediately,
+    and attach a 300 DPI PNG download button.
+    """
+    if callable(fig_or_builder):
+        if screen_cache_key is not None:
+            screen_png = _render_cached_screen_png(screen_cache_key, fig_or_builder)
+        else:
+            with _MPL_RENDER_LOCK:
+                fig = fig_or_builder()
+                try:
+                    screen_png = figure_to_png_bytes(fig, dpi=SCREEN_DPI, close_fig=False)
+                finally:
+                    plt.close(fig)
+        st.image(screen_png, width="stretch")
+
+        def _export_png_bytes() -> bytes:
+            with _MPL_RENDER_LOCK:
+                export_fig = fig_or_builder()
+                return figure_to_png_bytes(export_fig, dpi=EXPORT_DPI, close_fig=True)
+
+        download_data: Union[bytes, Callable[[], bytes]] = _export_png_bytes
+    else:
+        fig = fig_or_builder
+        with _MPL_RENDER_LOCK:
+            try:
+                screen_png = figure_to_png_bytes(fig, dpi=SCREEN_DPI, close_fig=False)
+                download_data = figure_to_png_bytes(fig, dpi=EXPORT_DPI, close_fig=False)
+            finally:
+                plt.close(fig)
+        st.image(screen_png, width="stretch")
 
     st.download_button(
         label=button_label,
-        data=png_bytes,
+        data=download_data,
         file_name=file_name,
         mime="image/png",
         key=button_key,
+        on_click="ignore",
         width="stretch",
     )
 
@@ -1185,6 +1419,33 @@ def _apply_dataset_defaults_to_state(dataset_name: str) -> None:
     for key, val in mapping.items():
         st.session_state[key] = val
     st.session_state["_loaded_dataset_defaults"] = dataset_name
+
+
+def _apply_forecast_defaults_to_state(
+    dataset_name: str,
+    well_filter: str,
+    raw_df: Optional[pd.DataFrame],
+    csv_digest: Optional[str] = None,
+) -> None:
+    """
+    Re-initialize Forecast Controls defaults from active dataset rates when
+    ``(dataset_name, well_filter)`` or uploaded custom CSV data changes.
+    """
+    ctx = (str(dataset_name), str(well_filter), csv_digest)
+    if st.session_state.get("_loaded_forecast_context") == ctx:
+        return
+
+    preset = get_dataset_defaults(dataset_name)
+    fc_defaults = compute_dataset_forecast_defaults(
+        raw_df,
+        fallback_oil_rate=DEFAULT_FALLBACK_OIL_RATE,
+        fallback_water_cut=float(preset["water_cut"]),
+        fallback_water_inj_rate=float(preset["water_inj_rate"]),
+    )
+    st.session_state["sb_oil_rate"] = fc_defaults["oil_rate"]
+    st.session_state["sb_water_cut"] = fc_defaults["water_cut"]
+    st.session_state["sb_water_inj_rate"] = fc_defaults["water_inj_rate"]
+    st.session_state["_loaded_forecast_context"] = ctx
 
 
 def _detect_col(columns: list[str], candidates: tuple[str, ...], fallback_idx: int = 0) -> str:
@@ -1299,6 +1560,22 @@ def _render_sidebar() -> dict[str, Any]:
         except Exception as exc:
             load_error = str(exc)
 
+        csv_digest = (
+            hashlib.sha1(uploaded_csv_bytes).hexdigest()[:12]
+            if uploaded_csv_bytes is not None
+            else None
+        )
+        _apply_forecast_defaults_to_state(
+            dataset_name=dataset_name,
+            well_filter=well_filter,
+            raw_df=raw_df,
+            csv_digest=csv_digest,
+        )
+        if raw_df is None and st.session_state.get("active_dataset") != (dataset_name, well_filter):
+            st.session_state["replay_playing"] = False
+            st.session_state["_replay_advance_pending"] = False
+            st.session_state["active_dataset"] = None
+
         st.divider()
         st.subheader("PVT Parameters")
 
@@ -1404,6 +1681,10 @@ def _render_sidebar() -> dict[str, Any]:
                 st.caption(f"Theoretical B ≈ {b_theo:,.1f} rb/psi | Aquifer Wi ≈ {wi_aq / 1e6:,.2f} MMrb")
             else:
                 st.caption(f"Theoretical B ≈ {b_theo:,.1f} rb/psi")
+        st.caption(
+            "Geometric inputs (k, φ, μw, ct, re) govern dimensionless time tD; "
+            "the history-matching optimizer fits effective B freely from production history."
+        )
 
         st.divider()
         st.subheader("Forecast Controls")
@@ -1420,6 +1701,7 @@ def _render_sidebar() -> dict[str, Any]:
     return {
         "dataset_name": dataset_name,
         "well_filter": well_filter,
+        "csv_digest": csv_digest,
         "raw_df": raw_df,
         "load_error": load_error,
         "use_provided_pvt": use_provided_pvt,
@@ -1451,7 +1733,7 @@ def _render_sidebar() -> dict[str, Any]:
 
 
 def _render_kpi_strip(mbe_result: MBEResult, prod_df: pd.DataFrame) -> None:
-    """Render the 6-column top KPI metric strip."""
+    """Render the two-row, 3-column KPI metric grid."""
     np_last = float(prod_df["Np_STB"].iloc[-1])
     rf_pct = 100.0 * np_last / mbe_result.N if mbe_result.N > 0.0 else 0.0
 
@@ -1463,37 +1745,39 @@ def _render_kpi_strip(mbe_result: MBEResult, prod_df: pd.DataFrame) -> None:
     rmse_display = f"{mbe_result.RMSE:,.0f}" if mbe_result.RMSE >= 1000.0 else f"{mbe_result.RMSE:,.2f}"
     rf_display = f"{rf_pct:.2f}%" if (mbe_result.N >= 1.0 and rf_pct <= 200.0) else "N/A (Aq-Dominated)"
 
-    cols = st.columns(6)
-    cols[0].metric("Fitted OOIP (MMSTB)", f"{mbe_result.N_mmstb:,.2f}", border=True)
-    cols[1].metric("Gas Cap Ratio (m)", f"{mbe_result.m:.4f}", border=True)
-    cols[2].metric(
-        f"Aquifer ({mbe_result.aquifer_constant_name})" if mbe_result.aquifer_model != "none" else "Aquifer Constant",
-        aq_display,
-        border=True,
-    )
-    cols[3].metric("Fit R²", f"{mbe_result.R2:.4f}", border=True)
-    cols[4].metric("RMSE (rb)", rmse_display, border=True)
-    cols[5].metric("Current Recovery Factor", rf_display, border=True)
+    row1 = st.columns(3)
+    row1[0].metric("Fitted OOIP (MMSTB)", f"{mbe_result.N_mmstb:,.2f}", border=True)
+    row1[1].metric("Gas Cap Ratio (m)", f"{mbe_result.m:.4f}", border=True)
+    row1[2].metric("Aquifer Constant", aq_display, border=True)
+
+    row2 = st.columns(3)
+    row2[0].metric("Fit R²", f"{mbe_result.R2:.4f}", border=True)
+    row2[1].metric("RMSE (rb)", rmse_display, border=True)
+    row2[2].metric("Recovery Factor (%)", rf_display, border=True)
 
 
-def _render_tab1_overview(prod_df: pd.DataFrame, pvt_df: pd.DataFrame) -> None:
+def _render_tab1_overview(
+    prod_df: pd.DataFrame,
+    pvt_df: pd.DataFrame,
+    analysis_sig: tuple[Any, ...],
+) -> None:
     """Tab 1 — Production & PVT Overview."""
     col1, col2 = st.columns(2)
     with col1:
-        fig_prod = plot_production_pressure_overview(prod_df)
         _render_figure_with_download(
-            fig_prod,
+            lambda: plot_production_pressure_overview(prod_df),
             file_name="production_pressure_overview.png",
-            button_label="Download Production Overview (300 DPI PNG)",
+            button_label="Download Overview (PNG)",
             button_key="dl_tab1_prod",
+            screen_cache_key=("tab1_prod", analysis_sig[0]),
         )
     with col2:
-        fig_pvt = plot_pvt_overview(pvt_df)
         _render_figure_with_download(
-            fig_pvt,
+            lambda: plot_pvt_overview(pvt_df),
             file_name="pvt_overview.png",
-            button_label="Download PVT Overview (300 DPI PNG)",
+            button_label="Download PVT (PNG)",
             button_key="dl_tab1_pvt",
+            screen_cache_key=("tab1_pvt", analysis_sig[:2]),
         )
 
     with st.expander("Monthly Production & Pressure DataFrame", expanded=False):
@@ -1503,45 +1787,54 @@ def _render_tab1_overview(prod_df: pd.DataFrame, pvt_df: pd.DataFrame) -> None:
         st.dataframe(pvt_df, width="stretch", hide_index=True)
 
 
-def _render_tab2_diagnostics(mbe_result: MBEResult) -> None:
+def _render_tab2_diagnostics(
+    mbe_result: MBEResult,
+    analysis_sig: tuple[Any, ...],
+) -> None:
     """Tab 2 — Havlena-Odeh & Campbell Diagnostics."""
     st.info(generate_diagnostic_note(mbe_result))
 
     col1, col2 = st.columns(2)
     with col1:
-        fig_ho1 = plot_havlena_odeh_gas_cap(mbe_result)
         _render_figure_with_download(
-            fig_ho1,
+            lambda: plot_havlena_odeh_gas_cap(mbe_result),
             file_name="havlena_odeh_gas_cap.png",
-            button_label="Download Havlena-Odeh Plot 1 (300 DPI PNG)",
+            button_label="Download Plot 1 (PNG)",
             button_key="dl_tab2_ho1",
+            screen_cache_key=("tab2_ho1", analysis_sig),
         )
     with col2:
-        fig_ho2 = plot_havlena_odeh_water_drive(mbe_result)
         _render_figure_with_download(
-            fig_ho2,
+            lambda: plot_havlena_odeh_water_drive(mbe_result),
             file_name="havlena_odeh_water_drive.png",
-            button_label="Download Havlena-Odeh Plot 2 (300 DPI PNG)",
+            button_label="Download Plot 2 (PNG)",
             button_key="dl_tab2_ho2",
+            screen_cache_key=("tab2_ho2", analysis_sig),
         )
 
     col3, col4 = st.columns([2, 1])
     with col3:
-        fig_camp = plot_campbell(mbe_result)
         _render_figure_with_download(
-            fig_camp,
+            lambda: plot_campbell(mbe_result),
             file_name="campbell_diagnostic.png",
-            button_label="Download Campbell Curve (300 DPI PNG)",
+            button_label="Download Campbell (PNG)",
             button_key="dl_tab2_campbell",
+            screen_cache_key=("tab2_campbell", analysis_sig),
         )
     with col4:
         st.markdown("#### Diagnostic Table Preview")
-        preview_cols = [
-            c
-            for c in ("time_days", "pressure_psi", "Np_STB", "F", "Et", "We", "X1", "Y1", "X2", "Y2")
-            if c in mbe_result.diagnostic_table.columns
-        ]
-        st.dataframe(mbe_result.diagnostic_table[preview_cols], width="stretch", hide_index=True, height=340)
+        preview_df = prepare_diagnostic_preview_df(mbe_result)
+        st.dataframe(
+            preview_df,
+            width="stretch",
+            hide_index=True,
+            height=340,
+            column_config=(
+                {"We": st.column_config.NumberColumn("We", format="%,.1f")}
+                if "We" in preview_df.columns
+                else None
+            ),
+        )
 
 
 def _render_tab3_drives_and_aquifers(
@@ -1549,6 +1842,7 @@ def _render_tab3_drives_and_aquifers(
     prepared_df: pd.DataFrame,
     cfg: dict[str, Any],
     pvt_ref_kwargs: dict[str, Optional[float]],
+    analysis_sig: tuple[Any, ...],
 ) -> None:
     """Tab 3 — Dynamic Drive Indices & Aquifer Comparison."""
     col_left, col_right = st.columns([1.2, 1.0])
@@ -1559,12 +1853,12 @@ def _render_tab3_drives_and_aquifers(
             horizontal=True,
             key="tab3_di_xcol",
         )
-        fig_di = plot_drive_indices(mbe_result, x_col=x_choice)
         _render_figure_with_download(
-            fig_di,
+            lambda: plot_drive_indices(mbe_result, x_col=x_choice),
             file_name="dynamic_drive_indices.png",
-            button_label="Download Drive Indices Chart (300 DPI PNG)",
+            button_label="Download Drive Indices (PNG)",
             button_key="dl_tab3_di",
+            screen_cache_key=("tab3_di", analysis_sig, x_choice),
         )
 
     comparison_df, influx_by_model = run_aquifer_comparison(
@@ -1588,12 +1882,12 @@ def _render_tab3_drives_and_aquifers(
 
     with col_right:
         t_days = prepared_df["time_days"].to_numpy(dtype=np.float64)
-        fig_aq = plot_aquifer_comparison(t_days, influx_by_model)
         _render_figure_with_download(
-            fig_aq,
+            lambda: plot_aquifer_comparison(t_days, influx_by_model),
             file_name="aquifer_model_comparison.png",
-            button_label="Download Aquifer Comparison (300 DPI PNG)",
+            button_label="Download Aquifer Plot (PNG)",
             button_key="dl_tab3_aq",
+            screen_cache_key=("tab3_aq", analysis_sig),
         )
 
     st.markdown("#### Multi-Model MBE & Aquifer Fit Comparison")
@@ -1697,6 +1991,7 @@ def _render_tab4_forecast_and_export(
     cfg: dict[str, Any],
     aq_kwargs: dict[str, Any],
     pvt_ref_kwargs: dict[str, Optional[float]],
+    analysis_sig: tuple[Any, ...],
 ) -> None:
     """Tab 4 — Pressure Forecast & Multi-Sheet Excel Export."""
     pi_fc = pvt_ref_kwargs["pi"] if pvt_ref_kwargs["pi"] is not None else float(prepared_df["pressure_psi"].iloc[0])
@@ -1752,18 +2047,26 @@ def _render_tab4_forecast_and_export(
         )
         fc_kpis[3].metric("Abandonment Floor", aband_str, border=True)
 
-        fig_fc = plot_pressure_forecast(
-            history_df=prepared_df,
-            forecast_result=forecast_res,
-            pb_psi=pb_val if pb_val > 0.0 else None,
-            p_min_psi=cfg["p_min_psi"],
-            time_unit="months",
-        )
         _render_figure_with_download(
-            fig_fc,
+            lambda: plot_pressure_forecast(
+                history_df=prepared_df,
+                forecast_result=forecast_res,
+                pb_psi=pb_val if pb_val > 0.0 else None,
+                p_min_psi=cfg["p_min_psi"],
+                time_unit="months",
+            ),
             file_name="pressure_depletion_forecast.png",
-            button_label="Download Pressure Forecast (300 DPI PNG)",
+            button_label="Download Forecast (PNG)",
             button_key="dl_tab4_forecast",
+            screen_cache_key=(
+                "tab4_fc",
+                analysis_sig,
+                cfg["oil_rate"],
+                cfg["n_months"],
+                cfg["water_cut"],
+                cfg["water_inj_rate"],
+                cfg["p_min_psi"],
+            ),
         )
 
         with st.expander("Monthly Pressure Forecast Table", expanded=True):
@@ -1787,18 +2090,18 @@ def _render_tab4_forecast_and_export(
         "water_injection_rate_stb_day": cfg["water_inj_rate"],
         "p_min_psi": cfg["p_min_psi"],
     }
-    excel_bytes = build_excel_report_bytes(
-        mbe_result=mbe_result,
-        production_df=prepared_df,
-        forecast_df=forecast_res,
-        metadata=metadata,
-    )
     st.download_button(
-        label="Download Multi-Sheet Excel Report (.xlsx)",
-        data=excel_bytes,
+        label="Download Excel Report (.xlsx)",
+        data=lambda: build_excel_report_bytes(
+            mbe_result=mbe_result,
+            production_df=prepared_df,
+            forecast_df=forecast_res,
+            metadata=metadata,
+        ),
         file_name="mbe_aquifer_diagnostic_report.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key="dl_tab4_excel",
+        on_click="ignore",
         type="primary",
         width="stretch",
     )
@@ -1806,8 +2109,11 @@ def _render_tab4_forecast_and_export(
 
 def _start_replay(total_months: int) -> None:
     """Callback to start/resume progressive monthly replay."""
-    if st.session_state.get("replay_step", total_months) >= total_months:
+    current = int(st.session_state.get("replay_month", total_months))
+    if current >= total_months:
+        st.session_state["replay_month"] = 3
         st.session_state["replay_step"] = 3
+        st.session_state["replay_slider"] = 3
     st.session_state["replay_playing"] = True
     st.session_state["_replay_advance_pending"] = False
 
@@ -1822,14 +2128,29 @@ def _reset_replay() -> None:
     """Callback to reset replay back to Month 3."""
     st.session_state["replay_playing"] = False
     st.session_state["_replay_advance_pending"] = False
+    st.session_state["replay_month"] = 3
     st.session_state["replay_step"] = 3
+    st.session_state["replay_slider"] = 3
+
+
+def _step_replay(total_months: int, step_size: int) -> None:
+    """Callback to advance replay by ``step_size`` months in a single rerun."""
+    current = int(st.session_state.get("replay_month", 3))
+    new_step = min(total_months, current + int(step_size))
+    st.session_state["replay_playing"] = False
+    st.session_state["_replay_advance_pending"] = False
+    st.session_state["replay_month"] = new_step
+    st.session_state["replay_step"] = new_step
+    st.session_state["replay_slider"] = new_step
 
 
 def _on_replay_slider_change() -> None:
     """Callback when user manually drags the replay timestep slider."""
+    val = int(st.session_state["replay_slider"])
     st.session_state["replay_playing"] = False
     st.session_state["_replay_advance_pending"] = False
-    st.session_state["replay_step"] = int(st.session_state["replay_slider"])
+    st.session_state["replay_month"] = val
+    st.session_state["replay_step"] = val
 
 
 def _render_tab5_replay(
@@ -1837,67 +2158,73 @@ def _render_tab5_replay(
     cfg: dict[str, Any],
     aq_kwargs: dict[str, Any],
     pvt_ref_kwargs: dict[str, Optional[float]],
+    analysis_sig: tuple[Any, ...],
 ) -> None:
     """Tab 5 — Live Monthly Replay Mode."""
     total_months = len(prepared_df)
-    dataset_sig = f"{cfg['dataset_name']}::{cfg['well_filter']}::{total_months}"
+    sync_replay_state(st.session_state, cfg["dataset_name"], cfg["well_filter"], total_months)
 
-    if st.session_state.get("replay_dataset_sig") != dataset_sig:
-        st.session_state["replay_dataset_sig"] = dataset_sig
-        st.session_state["replay_step"] = total_months
-        st.session_state["replay_playing"] = False
-        st.session_state["_replay_advance_pending"] = False
-
-    st.session_state.setdefault("replay_step", total_months)
-    st.session_state.setdefault("replay_playing", False)
-
-    if st.session_state.get("_replay_advance_pending", False):
-        st.session_state["_replay_advance_pending"] = False
-        next_step = int(st.session_state["replay_step"]) + 1
-        if next_step >= total_months:
-            st.session_state["replay_step"] = total_months
-            st.session_state["replay_playing"] = False
-        else:
-            st.session_state["replay_step"] = next_step
-
-    current_step = min(max(3, int(st.session_state["replay_step"])), total_months)
-    st.session_state["replay_step"] = current_step
-
-    ctrl_cols = st.columns([1.0, 1.0, 1.0, 1.4, 3.6])
-    with ctrl_cols[0]:
-        if st.session_state["replay_playing"]:
-            st.button("Pause", on_click=_pause_replay, key="btn_replay_pause", width="stretch")
-        else:
-            st.button("Play Replay", on_click=_start_replay, args=(total_months,), key="btn_replay_play", type="primary", width="stretch")
-    with ctrl_cols[1]:
-        st.button("Reset (Month 3)", on_click=_reset_replay, key="btn_replay_reset", width="stretch")
-    with ctrl_cols[2]:
-        step_inc_disabled = current_step >= total_months
-        if st.button("Step +1", disabled=step_inc_disabled, key="btn_replay_step_plus", width="stretch"):
-            st.session_state["replay_playing"] = False
-            st.session_state["replay_step"] = min(total_months, current_step + 1)
-            st.rerun()
+    ctrl_cols = st.columns([1.0, 1.0, 1.0, 1.3, 1.4], vertical_alignment="bottom")
     with ctrl_cols[3]:
         replay_delay = st.selectbox(
             "Step Speed",
-            options=[0.15, 0.30, 0.60, 1.00],
-            index=1,
+            options=list(REPLAY_SPEED_OPTIONS),
+            index=REPLAY_SPEED_OPTIONS.index(DEFAULT_REPLAY_DELAY_SEC),
             format_func=lambda s: f"{s:.2f} s/month",
             key="sb_replay_speed",
-            label_visibility="collapsed",
         )
     with ctrl_cols[4]:
-        if total_months > 3:
-            st.session_state["replay_slider"] = current_step
-            st.slider(
-                "Replay Timestep (Month)",
-                min_value=3,
-                max_value=total_months,
-                key="replay_slider",
-                on_change=_on_replay_slider_change,
+        step_size = int(
+            st.selectbox(
+                "Step Size (months)",
+                options=list(REPLAY_STEP_SIZE_OPTIONS),
+                index=0,
+                key="sb_replay_step_size",
             )
+        )
+
+    if st.session_state.get("_replay_advance_pending", False):
+        st.session_state["_replay_advance_pending"] = False
+        next_step = int(st.session_state["replay_month"]) + step_size
+        if next_step >= total_months:
+            st.session_state["replay_month"] = total_months
+            st.session_state["replay_step"] = total_months
+            st.session_state["replay_playing"] = False
         else:
-            st.info("Dataset has 3 timesteps (Month 3 of 3).")
+            st.session_state["replay_month"] = next_step
+            st.session_state["replay_step"] = next_step
+
+    current_step = sync_replay_state(st.session_state, cfg["dataset_name"], cfg["well_filter"], total_months)
+
+    with ctrl_cols[0]:
+        if st.session_state["replay_playing"]:
+            st.button("⏸ Pause", on_click=_pause_replay, key="btn_replay_pause", width="stretch")
+        else:
+            st.button("▶ Play", on_click=_start_replay, args=(total_months,), key="btn_replay_play", type="primary", width="stretch")
+    with ctrl_cols[1]:
+        st.button("↺ Reset", on_click=_reset_replay, key="btn_replay_reset", width="stretch")
+    with ctrl_cols[2]:
+        step_inc_disabled = current_step >= total_months
+        st.button(
+            f"Step +{step_size}",
+            on_click=_step_replay,
+            args=(total_months, step_size),
+            disabled=step_inc_disabled,
+            key="btn_replay_step_plus",
+            width="stretch",
+        )
+
+    if total_months > 3:
+        st.session_state["replay_slider"] = current_step
+        st.slider(
+            "Replay Timestep (Month)",
+            min_value=3,
+            max_value=total_months,
+            key="replay_slider",
+            on_change=_on_replay_slider_change,
+        )
+    else:
+        st.info("Dataset has 3 timesteps (Month 3 of 3).")
 
     snap = _cached_replay_slice(
         df=prepared_df,
@@ -1924,32 +2251,32 @@ def _render_tab5_replay(
 
     c_r1, c_r2 = st.columns(2)
     with c_r1:
-        fig_ho = (
-            plot_havlena_odeh_water_drive(snap.mbe_result, title=f"Replay Month {snap.month}: Havlena-Odeh Water-Drive")
-            if cfg["aquifer_model"] != "none"
-            else plot_havlena_odeh_gas_cap(snap.mbe_result, title=f"Replay Month {snap.month}: Havlena-Odeh Gas-Cap")
-        )
         _render_figure_with_download(
-            fig_ho,
+            (
+                (lambda: plot_havlena_odeh_water_drive(snap.mbe_result, title=f"Replay Month {snap.month}: Havlena-Odeh Water-Drive"))
+                if cfg["aquifer_model"] != "none"
+                else (lambda: plot_havlena_odeh_gas_cap(snap.mbe_result, title=f"Replay Month {snap.month}: Havlena-Odeh Gas-Cap"))
+            ),
             file_name=f"replay_month_{snap.month}_havlena_odeh.png",
-            button_label="Download Replay Havlena-Odeh (PNG)",
+            button_label="Download Plot 2 (PNG)" if cfg["aquifer_model"] != "none" else "Download Plot 1 (PNG)",
             button_key="dl_tab5_ho",
+            screen_cache_key=("tab5_ho", analysis_sig, snap.month),
         )
     with c_r2:
-        fig_camp = plot_campbell(snap.mbe_result, title=f"Replay Month {snap.month}: Campbell Curve")
         _render_figure_with_download(
-            fig_camp,
+            lambda: plot_campbell(snap.mbe_result, title=f"Replay Month {snap.month}: Campbell Curve"),
             file_name=f"replay_month_{snap.month}_campbell.png",
-            button_label="Download Replay Campbell (PNG)",
+            button_label="Download Campbell (PNG)",
             button_key="dl_tab5_campbell",
+            screen_cache_key=("tab5_campbell", analysis_sig, snap.month),
         )
 
-    fig_di = plot_drive_indices(snap.mbe_result, title=f"Replay Month {snap.month}: Dynamic Drive Indices")
     _render_figure_with_download(
-        fig_di,
+        lambda: plot_drive_indices(snap.mbe_result, title=f"Replay Month {snap.month}: Dynamic Drive Indices"),
         file_name=f"replay_month_{snap.month}_drive_indices.png",
-        button_label="Download Replay Drive Indices (PNG)",
+        button_label="Download Drive Indices (PNG)",
         button_key="dl_tab5_di",
+        screen_cache_key=("tab5_di", analysis_sig, snap.month),
     )
 
     if st.session_state["replay_playing"] and current_step < total_months:
@@ -2027,29 +2354,66 @@ def main() -> None:
         st.error(f"MBE calculation error: {exc}")
         return
 
+    sync_replay_state(st.session_state, cfg["dataset_name"], cfg["well_filter"], len(prepared_df))
+
+    dataset_sig = (
+        cfg["dataset_name"],
+        cfg["well_filter"],
+        cfg.get("csv_digest"),
+        len(prepared_df),
+        float(prepared_df["Np_STB"].iloc[-1]),
+        float(prepared_df["Np_STB"].sum()),
+        float(prepared_df["pressure_psi"].mean()),
+    )
+    pvt_sig = (
+        cfg["use_provided_pvt"],
+        cfg["temp_f"],
+        cfg["api"],
+        cfg["gas_gravity"],
+        cfg["pi"],
+        cfg["rsi"],
+        cfg["cw"],
+        cfg["cf"],
+        cfg["swi"],
+        cfg["z_method"],
+    )
+    analysis_sig: tuple[Any, ...] = (
+        dataset_sig,
+        pvt_sig,
+        cfg["aquifer_model"],
+        cfg["fit_m"],
+        cfg["k"],
+        cfg["phi"],
+        cfg["mu_w"],
+        cfg["re"],
+        cfg["ra"],
+        cfg["theta"],
+        cfg["veh_geometry"],
+    )
+
     _render_kpi_strip(mbe_result, prepared_df)
     st.divider()
 
     tabs = st.tabs(
         [
-            "Production & PVT Overview",
-            "Havlena-Odeh & Campbell Diagnostics",
-            "Dynamic Drive Indices & Aquifer Comparison",
-            "Pressure Forecast & Excel Export",
-            "Live Monthly Replay Mode",
+            "Overview",
+            "Havlena–Odeh & Campbell",
+            "Drive & Aquifers",
+            "Forecast & Export",
+            "Live Replay",
         ]
     )
 
     with tabs[0]:
-        _render_tab1_overview(prepared_df, pvt_df)
+        _render_tab1_overview(prepared_df, pvt_df, analysis_sig)
     with tabs[1]:
-        _render_tab2_diagnostics(mbe_result)
+        _render_tab2_diagnostics(mbe_result, analysis_sig)
     with tabs[2]:
-        _render_tab3_drives_and_aquifers(mbe_result, prepared_df, cfg, pvt_ref_kwargs)
+        _render_tab3_drives_and_aquifers(mbe_result, prepared_df, cfg, pvt_ref_kwargs, analysis_sig)
     with tabs[3]:
-        _render_tab4_forecast_and_export(mbe_result, prepared_df, cfg, aq_kwargs, pvt_ref_kwargs)
+        _render_tab4_forecast_and_export(mbe_result, prepared_df, cfg, aq_kwargs, pvt_ref_kwargs, analysis_sig)
     with tabs[4]:
-        _render_tab5_replay(prepared_df, cfg, aq_kwargs, pvt_ref_kwargs)
+        _render_tab5_replay(prepared_df, cfg, aq_kwargs, pvt_ref_kwargs, analysis_sig)
 
 
 if __name__ == "__main__":
